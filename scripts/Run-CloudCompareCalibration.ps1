@@ -37,6 +37,9 @@ param(
     [int] $IcpFinalOverlapPercent = 50,
 
     [Parameter(Mandatory = $false)]
+    [int] $IcpMaxThreadCount = 0,
+
+    [Parameter(Mandatory = $false)]
     [int] $Verbosity = 1,
 
     [Parameter(Mandatory = $false)]
@@ -101,6 +104,7 @@ if ([string]::IsNullOrWhiteSpace($WorkDir)) {
 $CsvSkipLines             = [int](Get-EffectiveParam -Name 'CsvSkipLines'             -Default 1   -ConfigTable $cfg -Bound $boundDict)
 $FilterDistanceMaxMm      = [double](Get-EffectiveParam -Name 'FilterDistanceMaxMm'      -Default 100 -ConfigTable $cfg -Bound $boundDict)
 $IcpFinalOverlapPercent   = [int](Get-EffectiveParam -Name 'IcpFinalOverlapPercent'   -Default 50  -ConfigTable $cfg -Bound $boundDict)
+$IcpMaxThreadCount        = [int](Get-EffectiveParam -Name 'IcpMaxThreadCount'        -Default 0   -ConfigTable $cfg -Bound $boundDict)
 $Verbosity                = [int](Get-EffectiveParam -Name 'Verbosity'                -Default 1   -ConfigTable $cfg -Bound $boundDict)
 $ReferenceIsCsv           = [bool](Get-EffectiveParam -Name 'ReferenceIsCsv'           -Default $true -ConfigTable $cfg -Bound $boundDict)
 $UseSilentCli             = [bool](Get-EffectiveParam -Name 'UseSilentCli'             -Default $true -ConfigTable $cfg -Bound $boundDict)
@@ -226,6 +230,37 @@ function Get-GlobalShiftLogLines([string] $LogFilePath) {
         return @()
     }
     return @($shiftLines | Select-Object -Unique)
+}
+
+function Get-CloudCompareProcessedSeconds([string] $LogFilePath) {
+    if (-not (Test-Path -LiteralPath $LogFilePath -PathType Leaf)) {
+        return [double]::NaN
+    }
+    $allLines = Get-Content -LiteralPath $LogFilePath -ErrorAction SilentlyContinue
+    if ($null -eq $allLines) {
+        return [double]::NaN
+    }
+    foreach ($line in $allLines) {
+        if ($line -match 'Processed finished in\s+([-\d.eE+]+)\s*s') {
+            $v = 0.0
+            if ([double]::TryParse($matches[1], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$v)) {
+                return $v
+            }
+        }
+    }
+    return [double]::NaN
+}
+
+function Format-Duration([double] $Seconds) {
+    if ([double]::IsNaN($Seconds)) { return 'n/a' }
+    $ts = [TimeSpan]::FromSeconds($Seconds)
+    if ($ts.TotalHours -ge 1) {
+        return ('{0:D2}:{1:D2}:{2:D2} ({3:N2}s)' -f [int]$ts.TotalHours, $ts.Minutes, $ts.Seconds, $Seconds)
+    }
+    if ($ts.TotalMinutes -ge 1) {
+        return ('{0:D2}:{1:D2} ({2:N2}s)' -f [int]$ts.TotalMinutes, $ts.Seconds, $Seconds)
+    }
+    return ('{0:N2}s' -f $Seconds)
 }
 
 function Get-C2CMeanStdStats([string] $LogFilePath) {
@@ -398,8 +433,20 @@ $openRefCmd = if ($ReferenceIsCsv) {
     "-O -GLOBAL_SHIFT FIRST `"$ReferenceCloudPath`""
 }
 
+# Lần load A đầu tiên (chỉ để cố định Global Shift origin theo A — khớp với GUI khi user mở A trước).
+# Sau đó POP_CLOUDS để xóa A, mọi load tiếp theo dùng GLOBAL_SHIFT FIRST sẽ tái sử dụng shift của A.
+$openRefAutoCmd = if ($ReferenceIsCsv) {
+    "-O -SKIP $CsvSkipLines -GLOBAL_SHIFT AUTO `"$ReferenceCloudPath`""
+} else {
+    "-O -GLOBAL_SHIFT AUTO `"$ReferenceCloudPath`""
+}
+
 # Ghi lại thời điểm trước chạy để lọc file matrix mới (nếu cần)
 $beforeRun = Get-Date
+
+# Đo wall-clock tổng pipeline + từng phase. Bổ sung số liệu "CC processed" từ log để
+# tách biệt thời gian thực thi CloudCompare và overhead PowerShell.
+$swTotal = [System.Diagnostics.Stopwatch]::StartNew()
 
 # Giai đoạn 1: chạy tới ICP; ma trận chỉ biết đường dẫn sau khi CC ghi file.
 # -NO_TIMESTAMP: wiki — tránh hậu tố thời gian trên tên file output (gồm ma trận ICP).
@@ -412,7 +459,12 @@ $phase1Lines = @(
     "-AUTO_SAVE OFF",
     "-NO_TIMESTAMP",
     "-LOG_FILE `"$phase1LogFile`"",
-    "-O -SKIP $CsvSkipLines -GLOBAL_SHIFT AUTO `"$ComparedCsvPath`"",
+    # Bước 0 (prep): nạp A trước với AUTO để khoá Global Shift origin theo A,
+    # khớp đúng với hành vi GUI khi user mở A trước rồi mới đến B.
+    $openRefAutoCmd,
+    "-POP_CLOUDS",
+    # Từ đây mọi load đều dùng GLOBAL_SHIFT FIRST -> tái sử dụng shift của A.
+    "-O -SKIP $CsvSkipLines -GLOBAL_SHIFT FIRST `"$ComparedCsvPath`"",
     "-SAVE_CLOUDS FILE `"$bOrigBin`"",
     $openRefCmd,
     "-C2C_DIST",
@@ -423,7 +475,15 @@ $phase1Lines = @(
     $openRefCmd,
     "-C2C_DIST",
     "-SAVE_CLOUDS FILE `"$distPreIcp $distPreIcpRefA`"",
-    "-ICP -OVERLAP $IcpFinalOverlapPercent",
+    # ICP options khớp GUI defaults: random sampling 50000, RMS diff 1e-5, rotation tự do XYZ.
+    # Mặc định CLI là 20000 sampling + 1e-6 -> cho kết quả khác GUI.
+    # -MAX_TCOUNT: chỉ được hỗ trợ trên build CC mới (đã có trong master; v2.14.beta một số build có/không).
+    # Nếu CC không nhận, sẽ log "unknown command line option" -> set IcpMaxThreadCount=0 để tắt.
+    $(if ($IcpMaxThreadCount -gt 0) {
+        "-ICP -OVERLAP $IcpFinalOverlapPercent -RANDOM_SAMPLING_LIMIT 50000 -MIN_ERROR_DIFF 1e-5 -ROT XYZ -MAX_TCOUNT $IcpMaxThreadCount"
+    } else {
+        "-ICP -OVERLAP $IcpFinalOverlapPercent -RANDOM_SAMPLING_LIMIT 50000 -MIN_ERROR_DIFF 1e-5 -ROT XYZ"
+    }),
     "-C2C_DIST",
     "-SAVE_CLOUDS FILE `"$distPostIcp $distPostIcpRefA`""
 )
@@ -444,11 +504,14 @@ Write-Host "Chạy CloudCompare (phase 1: tới sau C2C sau ICP)..."
     $bAlignedOut,
     $acceptanceReport
 ) | ForEach-Object { Remove-IfExists -Path $_ }
+$swPhase1 = [System.Diagnostics.Stopwatch]::StartNew()
 try {
     Invoke-CloudCompareCommandFile -ExePath $CloudCompareExe -CommandFilePath $phase1CmdFile -PhaseLabel "phase 1" -SilentMode $UseSilentCli
 } finally {
+    $swPhase1.Stop()
     Write-CloudCompareLogDelta -LogFilePath $phase1LogFile
 }
+Write-Host ("Phase 1 wall-clock: {0}" -f (Format-Duration -Seconds $swPhase1.Elapsed.TotalSeconds))
 
 $searchRoots = Get-SearchRootsForIcpMatrix -WorkDir $WorkDir -CsvPath $ComparedCsvPath -RefPath $ReferenceCloudPath
 $matrixFile = Find-IcpRegistrationMatrixFile -SearchRoots $searchRoots -NewerThan $beforeRun.AddSeconds(-2)
@@ -473,11 +536,14 @@ $metricsLines = @(
 )
 Set-Content -LiteralPath $phaseMetricsCmdFile -Value $metricsLines -Encoding UTF8
 Write-Host "Trích xuất dữ liệu bước 6 để tính metrics hậu ICP..."
+$swMetrics = [System.Diagnostics.Stopwatch]::StartNew()
 try {
     Invoke-CloudCompareCommandFile -ExePath $CloudCompareExe -CommandFilePath $phaseMetricsCmdFile -PhaseLabel "metrics sau bước 6" -SilentMode $UseSilentCli
 } finally {
+    $swMetrics.Stop()
     Write-CloudCompareLogDelta -LogFilePath $phaseMetricsLogFile
 }
+Write-Host ("Metrics export wall-clock: {0}" -f (Format-Duration -Seconds $swMetrics.Elapsed.TotalSeconds))
 
 $postIcpMetrics = Get-PostIcpDistanceMetrics -AscPath $distPostIcpAsc -ThresholdMm $PostIcpPassThresholdMm
 $metricsText = @()
@@ -506,11 +572,27 @@ $phase2Lines = @(
 Set-Content -LiteralPath $phase2CmdFile -Value $phase2Lines -Encoding UTF8
 
 Write-Host "Chạy CloudCompare (phase 2: APPLY_TRANS lên toàn bộ B)..."
+$swPhase2 = [System.Diagnostics.Stopwatch]::StartNew()
 try {
     Invoke-CloudCompareCommandFile -ExePath $CloudCompareExe -CommandFilePath $phase2CmdFile -PhaseLabel "phase 2" -SilentMode $UseSilentCli
 } finally {
+    $swPhase2.Stop()
     Write-CloudCompareLogDelta -LogFilePath $phase2LogFile
 }
+Write-Host ("Phase 2 wall-clock: {0}" -f (Format-Duration -Seconds $swPhase2.Elapsed.TotalSeconds))
+
+# Dừng wall-clock tổng trước khi build report (KHÔNG bao gồm bước launch GUI tuỳ chọn).
+$swTotal.Stop()
+$ccProcPhase1   = Get-CloudCompareProcessedSeconds -LogFilePath $phase1LogFile
+$ccProcMetrics  = Get-CloudCompareProcessedSeconds -LogFilePath $phaseMetricsLogFile
+$ccProcPhase2   = Get-CloudCompareProcessedSeconds -LogFilePath $phase2LogFile
+$ccProcTotal    = 0.0
+$ccProcAnyValid = $false
+foreach ($v in @($ccProcPhase1, $ccProcMetrics, $ccProcPhase2)) {
+    if (-not [double]::IsNaN($v)) { $ccProcTotal += $v; $ccProcAnyValid = $true }
+}
+
+Write-Host ("Tong wall-clock pipeline: {0}" -f (Format-Duration -Seconds $swTotal.Elapsed.TotalSeconds))
 
 # Báo cáo nghiệm thu (bước 9)
 $matrixText = Get-Content -LiteralPath $matrixPath -Raw -ErrorAction SilentlyContinue
@@ -564,6 +646,16 @@ $report += "Median: $($postIcpMetrics.MedianMm) mm"
 $report += "P90: $($postIcpMetrics.P90Mm) mm"
 $report += "P95: $($postIcpMetrics.P95Mm) mm"
 $report += "File metrics chi tiet: $postIcpMetricsPath"
+$report += ""
+$report += "--- Thời gian chạy pipeline ---"
+$report += "Phase 1 (load + C2C + filter + ICP + C2C):       wall-clock $(Format-Duration -Seconds $swPhase1.Elapsed.TotalSeconds) | CC processed $(Format-Duration -Seconds $ccProcPhase1)"
+$report += "Metrics export (BIN -> ASC bước 6):              wall-clock $(Format-Duration -Seconds $swMetrics.Elapsed.TotalSeconds) | CC processed $(Format-Duration -Seconds $ccProcMetrics)"
+$report += "Phase 2 (APPLY_TRANS lên B):                     wall-clock $(Format-Duration -Seconds $swPhase2.Elapsed.TotalSeconds) | CC processed $(Format-Duration -Seconds $ccProcPhase2)"
+if ($ccProcAnyValid) {
+    $report += "Tổng CC processed (phase1 + metrics + phase2):   $(Format-Duration -Seconds $ccProcTotal)"
+}
+$report += "Tổng wall-clock pipeline (không tính launch GUI): $(Format-Duration -Seconds $swTotal.Elapsed.TotalSeconds)"
+$report += "Ghi chú: wall-clock = thời gian từ PowerShell (bao gồm cả khởi động CC + plugin load); CC processed = dòng 'Processed finished in ...' do CloudCompare in ra (chỉ phần xử lý lệnh)."
 $report += ""
 $report += "--- B đã áp dụng cùng ma trận (bước 7): ---"
 $report += $bAlignedOut
